@@ -41,8 +41,15 @@ POWER_AUTOMATE_WEBHOOK_URL = os.environ["POWER_AUTOMATE_WEBHOOK_URL"]
 # to trade some reliability for speed again.
 MAX_WORKERS = 1
 
-# Pages scoring below this (mobile or desktop) are listed in the ClickUp comment.
+# Pages scoring below this (mobile or desktop) are listed, with reasons, in the
+# ClickUp comment.
 SCORE_THRESHOLD = 80
+
+# Max number of failing audits (reasons) listed per page/strategy.
+MAX_ISSUES = 6
+
+ISSUE_GROUPS = {"load-opportunities", "diagnostics", "insights"}
+SKIP_DISPLAY_MODES = {"notApplicable", "manual", "informative", "error"}
 
 # Adjust to your local timezone for the date shown in the report/comment.
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -68,6 +75,34 @@ def raise_with_body(resp):
         resp.raise_for_status()
 
 
+def extract_issues(lighthouse_result):
+    """Failing opportunities/diagnostics (the 'reasons' behind a low score),
+    biggest time savings first, e.g. 'Reduce unused JavaScript (saves ~0.8s,
+    Est savings of 205 KiB)'."""
+    audits = lighthouse_result["audits"]
+    refs = lighthouse_result["categories"]["performance"]["auditRefs"]
+    found = []
+    for idx, ref in enumerate(refs):
+        if ref.get("group") not in ISSUE_GROUPS:
+            continue
+        audit = audits.get(ref["id"])
+        if not audit or audit.get("score") is None or audit["score"] >= 0.9:
+            continue
+        if audit.get("scoreDisplayMode") in SKIP_DISPLAY_MODES:
+            continue
+        parts = []
+        savings_ms = (audit.get("details") or {}).get("overallSavingsMs") or 0
+        if savings_ms >= 100:
+            parts.append(f"saves ~{savings_ms / 1000:.1f}s")
+        if audit.get("displayValue"):
+            parts.append(audit["displayValue"])
+        title = audit["title"].replace("`", "")
+        text = f"{title} ({', '.join(parts)})" if parts else title
+        found.append((-savings_ms, idx, text))
+    found.sort()
+    return [text for _, _, text in found[:MAX_ISSUES]]
+
+
 def fetch_pagespeed(url, strategy, attempts=3):
     api_url = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed"
     params = {"url": url, "strategy": strategy, "key": PAGESPEED_API_KEY}
@@ -86,6 +121,7 @@ def fetch_pagespeed(url, strategy, attempts=3):
                 "tbt": round(audits["total-blocking-time"]["numericValue"]),
                 "cls": round(audits["cumulative-layout-shift"]["numericValue"], 3),
                 "si": round(audits["speed-index"]["numericValue"] / 1000, 2),
+                "issues": extract_issues(data["lighthouseResult"]),
             }
         except Exception as exc:  # noqa: BLE001 - want to retry on any failure
             last_error = exc
@@ -251,28 +287,35 @@ def render_image(rows, date_str):
     print(f"Rendered image: {OUTPUT_IMAGE}")
 
 
-def low_score_lines(rows):
-    lines = []
+def audits_to_fix_blocks(rows):
+    blocks = []
     for r in rows:
-        low = [
-            f"{label}: {metrics['score']}"
-            for label, metrics in (("Mobile", r["mobile"]), ("Desktop", r["desktop"]))
-            if metrics["score"] is not None and metrics["score"] < SCORE_THRESHOLD
-        ]
-        if low:
-            lines.append(f"- {r['url']} ({', '.join(low)})")
-    return lines
+        for label, m in (("Mobile", r["mobile"]), ("Desktop", r["desktop"])):
+            score = m["score"]
+            if score is None or score >= SCORE_THRESHOLD:
+                continue
+            lines = [f"{r['url']} - {label} (score {score})"]
+            lines += [f"  - {issue}" for issue in m.get("issues", [])]
+            blocks.append("\n".join(lines))
+    return blocks
 
 
-def post_clickup_comment(date_str, failed_tasks, rows):
-    text = f"PageSpeed Report - {date_str}"
-    low_lines = low_score_lines(rows)
-    if low_lines:
-        text += f"\n\nPages with a score below {SCORE_THRESHOLD} ({len(low_lines)}):\n" + "\n".join(low_lines)
-    else:
-        text += f"\n\nAll pages scored {SCORE_THRESHOLD} or above."
+def build_comment_text(date_str, image_url, failed_tasks, rows):
+    parts = [f"PageSpeed Report - {date_str}", image_url]
     if failed_tasks:
-        text += f"\n\n({len(failed_tasks)} check(s) failed after retries and are marked ERR - see GitHub Actions log)"
+        parts.append(
+            f"({len(failed_tasks)} check(s) failed after retries and are marked ERR - see GitHub Actions log)"
+        )
+    blocks = audits_to_fix_blocks(rows)
+    if blocks:
+        parts.append(f"Audits to fix (score below {SCORE_THRESHOLD}):")
+        parts.extend(blocks)
+    else:
+        parts.append(f"No pages scored below {SCORE_THRESHOLD}.")
+    return "\n\n".join(parts)
+
+
+def post_clickup_comment(text):
     resp = requests.post(
         f"https://api.clickup.com/api/v2/task/{CLICKUP_TASK_ID}/comment",
         headers={"Authorization": CLICKUP_API_TOKEN, "Content-Type": "application/json"},
@@ -283,16 +326,17 @@ def post_clickup_comment(date_str, failed_tasks, rows):
     print(f"ClickUp comment posted: {resp.status_code}")
 
 
-def upload_clickup_attachment():
+def upload_clickup_attachment(date_str):
     with open(OUTPUT_IMAGE, "rb") as f:
         resp = requests.post(
             f"https://api.clickup.com/api/v2/task/{CLICKUP_TASK_ID}/attachment",
             headers={"Authorization": CLICKUP_API_TOKEN},
-            files={"attachment": ("report.png", f, "image/png")},
+            files={"attachment": (f"PageSpeed-{date_str}.png", f, "image/png")},
             timeout=60,
         )
     raise_with_body(resp)
     print(f"ClickUp attachment uploaded: {resp.status_code}")
+    return resp.json()["url"]
 
 
 def main():
@@ -303,8 +347,8 @@ def main():
     rows, failed_tasks = build_rows(urls, date_str)
     push_to_excel(rows, date_str)
     render_image(rows, date_str)
-    post_clickup_comment(date_str, failed_tasks, rows)
-    upload_clickup_attachment()
+    image_url = upload_clickup_attachment(date_str)
+    post_clickup_comment(build_comment_text(date_str, image_url, failed_tasks, rows))
 
     print("Done.")
 
