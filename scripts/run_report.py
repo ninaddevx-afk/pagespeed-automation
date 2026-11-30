@@ -1,23 +1,17 @@
 """
 PageSpeed -> Excel (via Power Automate) -> ClickUp comment automation.
 
-Run on alternate weekdays via GitHub Actions. Reads config/urls.json, calls the
+Run on Mon/Wed/Fri via GitHub Actions. Reads config/urls.json, calls the
 PageSpeed Insights API for each URL (mobile + desktop), pushes the rows to
 an Excel table through a Power Automate HTTP-trigger flow, renders a styled
-table image with Playwright, uploads it to a ClickUp task and posts a comment
-containing the image URL (ClickUp shows a preview) plus audit details for every
-page whose score is below SCORE_THRESHOLD (default 60).
+table image with Playwright, and posts it to a ClickUp task as a comment +
+attachment.
 
 Required environment variables:
   PAGESPEED_API_KEY
   CLICKUP_API_TOKEN
   CLICKUP_TASK_ID
   POWER_AUTOMATE_WEBHOOK_URL
-
-Optional:
-  MAX_WORKERS       concurrent PageSpeed calls (default 3)
-  SCORE_THRESHOLD   report audit details for scores below this (default 60)
-  MAX_AUDITS        audits listed per URL/device (default 5)
 """
 
 import json
@@ -40,15 +34,15 @@ CLICKUP_API_TOKEN = os.environ["CLICKUP_API_TOKEN"]
 CLICKUP_TASK_ID = os.environ["CLICKUP_TASK_ID"]
 POWER_AUTOMATE_WEBHOOK_URL = os.environ["POWER_AUTOMATE_WEBHOOK_URL"]
 
-# How many PageSpeed calls to run at once. Lower to 1 if you hit 429s.
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "3"))
+# How many PageSpeed calls to run at once. Set to 1 for fully sequential
+# (one call at a time) - slower (~20-25 min for 25 URLs) but appears more
+# reliable, since hitting Google's Lighthouse backend concurrently seems to
+# increase transient 500/timeout errors. Raise back up (e.g. 5) if you want
+# to trade some reliability for speed again.
+MAX_WORKERS = 1
 
-# Pages scoring below this get their failing audits listed in the comment.
-SCORE_THRESHOLD = int(os.environ.get("SCORE_THRESHOLD", "60"))
-MAX_AUDITS = int(os.environ.get("MAX_AUDITS", "5"))
-
-# ClickUp comments have a size limit; stay safely under it.
-MAX_COMMENT_CHARS = 9000
+# Pages scoring below this (mobile or desktop) are listed in the ClickUp comment.
+SCORE_THRESHOLD = 80
 
 # Adjust to your local timezone for the date shown in the report/comment.
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -70,32 +64,8 @@ def raise_with_body(resp):
     """Like resp.raise_for_status(), but prints the response body first so
     failures are actionable in CI logs instead of a bare 'Bad Request'."""
     if not resp.ok:
-        safe_print(f"  [http {resp.status_code}] response body: {resp.text[:2000]}")
+        print(f"  [http {resp.status_code}] response body: {resp.text[:2000]}")
         resp.raise_for_status()
-
-
-def extract_issues(data, limit=MAX_AUDITS):
-    """Top failing performance audits, biggest estimated savings first."""
-    audits = data["lighthouseResult"]["audits"]
-    refs = data["lighthouseResult"]["categories"]["performance"]["auditRefs"]
-    issues = []
-    for ref in refs:
-        if ref.get("group") not in ("load-opportunities", "diagnostics"):
-            continue
-        audit = audits.get(ref["id"], {})
-        score = audit.get("score")
-        if score is None or score >= 0.9:
-            continue
-        savings_ms = (audit.get("details") or {}).get("overallSavingsMs", 0) or 0
-        issues.append(
-            {
-                "title": audit.get("title", ref["id"]),
-                "display": audit.get("displayValue", ""),
-                "savings_ms": round(savings_ms),
-            }
-        )
-    issues.sort(key=lambda i: i["savings_ms"], reverse=True)
-    return issues[:limit]
 
 
 def fetch_pagespeed(url, strategy, attempts=3):
@@ -103,11 +73,8 @@ def fetch_pagespeed(url, strategy, attempts=3):
     params = {"url": url, "strategy": strategy, "key": PAGESPEED_API_KEY}
     last_error = None
     for attempt in range(1, attempts + 1):
-        backoff = 5 * attempt
         try:
-            resp = requests.get(api_url, params=params, timeout=90)
-            if resp.status_code == 429 or resp.status_code >= 500:
-                backoff = 15 * attempt  # rate limited / server error: wait longer
+            resp = requests.get(api_url, params=params, timeout=60)
             raise_with_body(resp)
             data = resp.json()
             audits = data["lighthouseResult"]["audits"]
@@ -119,23 +86,19 @@ def fetch_pagespeed(url, strategy, attempts=3):
                 "tbt": round(audits["total-blocking-time"]["numericValue"]),
                 "cls": round(audits["cumulative-layout-shift"]["numericValue"], 3),
                 "si": round(audits["speed-index"]["numericValue"] / 1000, 2),
-                "issues": extract_issues(data),
             }
         except Exception as exc:  # noqa: BLE001 - want to retry on any failure
             last_error = exc
             safe_print(f"  [warn] {strategy} attempt {attempt} failed for {url}: {exc}")
             if attempt < attempts:
-                time.sleep(backoff)
+                time.sleep(5 * attempt)
     raise RuntimeError(f"PageSpeed failed for {url} ({strategy}): {last_error}")
 
 
 # None marks a metric that failed after all retries. Formatted per
 # destination: -1 (a value that can't occur naturally) for Excel's numeric
 # columns, "ERR" for the human-readable image.
-ERROR_METRICS = {
-    "score": None, "fcp": None, "lcp": None, "tbt": None, "cls": None, "si": None,
-    "issues": [],
-}
+ERROR_METRICS = {"score": None, "fcp": None, "lcp": None, "tbt": None, "cls": None, "si": None}
 
 
 def for_excel(v):
@@ -148,9 +111,14 @@ def for_display(v):
 
 def build_rows(urls, date_str):
     # Fire mobile+desktop for every URL as concurrent tasks (bounded by
-    # MAX_WORKERS). Each call keeps its own retry/backoff logic. A URL that
-    # still fails after all retries is recorded as an "ERR" row so the rest of
-    # the run (Excel write / image / ClickUp post) isn't thrown away.
+    # MAX_WORKERS). Each individual call still goes through fetch_pagespeed's
+    # own retry/backoff logic (the failsafe) - concurrency only affects how
+    # many of those retry-protected calls are in flight at once.
+    #
+    # A URL that still fails after all retries no longer aborts the whole
+    # run - it's recorded as an "ERR" row so the other ~49 successful calls
+    # (and the Excel write / image / ClickUp post) aren't thrown away over
+    # one flaky PageSpeed request.
     tasks = [(url, strategy) for url in urls for strategy in ("mobile", "desktop")]
     results = {}
     completed = 0
@@ -283,57 +251,28 @@ def render_image(rows, date_str):
     print(f"Rendered image: {OUTPUT_IMAGE}")
 
 
-def build_improvements(rows):
-    """Audit details for every URL/device whose score is below SCORE_THRESHOLD."""
+def low_score_lines(rows):
     lines = []
     for r in rows:
-        for label in ("mobile", "desktop"):
-            m = r[label]
-            if m["score"] is None or m["score"] >= SCORE_THRESHOLD:
-                continue
-            lines.append(f"\n{r['url']} - {label.title()} (score {m['score']})")
-            if not m["issues"]:
-                lines.append("  - No audit details available")
-            for i in m["issues"]:
-                extras = []
-                if i["savings_ms"]:
-                    extras.append(f"saves ~{i['savings_ms'] / 1000:.1f}s")
-                if i["display"]:
-                    extras.append(i["display"])
-                suffix = f" ({', '.join(extras)})" if extras else ""
-                lines.append(f"  - {i['title']}{suffix}")
-    if not lines:
-        return ""
-    return f"\n\nAudits to fix (score below {SCORE_THRESHOLD}):" + "\n".join(lines)
+        low = [
+            f"{label}: {metrics['score']}"
+            for label, metrics in (("Mobile", r["mobile"]), ("Desktop", r["desktop"]))
+            if metrics["score"] is not None and metrics["score"] < SCORE_THRESHOLD
+        ]
+        if low:
+            lines.append(f"- {r['url']} ({', '.join(low)})")
+    return lines
 
 
-def upload_clickup_attachment(date_str):
-    """Upload report.png to the task. Returns the file URL (or None)."""
-    with open(OUTPUT_IMAGE, "rb") as f:
-        resp = requests.post(
-            f"https://api.clickup.com/api/v2/task/{CLICKUP_TASK_ID}/attachment",
-            headers={"Authorization": CLICKUP_API_TOKEN},
-            files={"attachment": (f"PageSpeed-{date_str}.png", f, "image/png")},
-            timeout=60,
-        )
-    raise_with_body(resp)
-    print(f"ClickUp attachment uploaded: {resp.status_code}")
-    try:
-        return resp.json().get("url")
-    except ValueError:
-        return None
-
-
-def post_clickup_comment(date_str, failed_tasks, image_url=None, improvements=""):
+def post_clickup_comment(date_str, failed_tasks, rows):
     text = f"PageSpeed Report - {date_str}"
-    if image_url:
-        # URL on its own line so ClickUp can unfurl it into an image preview.
-        text += f"\n\n{image_url}"
+    low_lines = low_score_lines(rows)
+    if low_lines:
+        text += f"\n\nPages with a score below {SCORE_THRESHOLD} ({len(low_lines)}):\n" + "\n".join(low_lines)
+    else:
+        text += f"\n\nAll pages scored {SCORE_THRESHOLD} or above."
     if failed_tasks:
         text += f"\n\n({len(failed_tasks)} check(s) failed after retries and are marked ERR - see GitHub Actions log)"
-    text += improvements
-    if len(text) > MAX_COMMENT_CHARS:
-        text = text[:MAX_COMMENT_CHARS] + "\n... (truncated)"
     resp = requests.post(
         f"https://api.clickup.com/api/v2/task/{CLICKUP_TASK_ID}/comment",
         headers={"Authorization": CLICKUP_API_TOKEN, "Content-Type": "application/json"},
@@ -344,33 +283,28 @@ def post_clickup_comment(date_str, failed_tasks, image_url=None, improvements=""
     print(f"ClickUp comment posted: {resp.status_code}")
 
 
+def upload_clickup_attachment():
+    with open(OUTPUT_IMAGE, "rb") as f:
+        resp = requests.post(
+            f"https://api.clickup.com/api/v2/task/{CLICKUP_TASK_ID}/attachment",
+            headers={"Authorization": CLICKUP_API_TOKEN},
+            files={"attachment": ("report.png", f, "image/png")},
+            timeout=60,
+        )
+    raise_with_body(resp)
+    print(f"ClickUp attachment uploaded: {resp.status_code}")
+
+
 def main():
     date_str = datetime.now(IST).strftime("%d-%b-%Y")
     urls = load_urls()
-    print(
-        f"Running PageSpeed report for {len(urls)} URLs on {date_str} "
-        f"(workers={MAX_WORKERS}, threshold={SCORE_THRESHOLD})"
-    )
+    print(f"Running PageSpeed report for {len(urls)} URLs on {date_str}")
 
     rows, failed_tasks = build_rows(urls, date_str)
     push_to_excel(rows, date_str)
     render_image(rows, date_str)
-
-    # Upload first so the comment can include the image URL. If the upload
-    # fails, still post the text comment and keep the error visible.
-    image_url = None
-    upload_failed = False
-    try:
-        image_url = upload_clickup_attachment(date_str)
-    except Exception as exc:  # noqa: BLE001
-        upload_failed = True
-        safe_print(f"[warn] ClickUp attachment upload failed: {exc}")
-
-    post_clickup_comment(date_str, failed_tasks, image_url, build_improvements(rows))
-
-    if upload_failed:
-        # Fail the workflow run so you get GitHub's failure notification.
-        raise RuntimeError("Comment posted, but the image attachment upload failed")
+    post_clickup_comment(date_str, failed_tasks, rows)
+    upload_clickup_attachment()
 
     print("Done.")
 
