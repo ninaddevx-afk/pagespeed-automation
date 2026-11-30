@@ -43,10 +43,10 @@ MAX_WORKERS = 1
 
 # Pages scoring below this (mobile or desktop) are listed, with reasons, in the
 # ClickUp comment.
-SCORE_THRESHOLD = 80
+SCORE_THRESHOLD = 60
 
 # Max number of failing audits (reasons) listed per page/strategy.
-MAX_ISSUES = 6
+MAX_ISSUES = 5
 
 ISSUE_GROUPS = {"load-opportunities", "diagnostics", "insights"}
 SKIP_DISPLAY_MODES = {"notApplicable", "manual", "informative", "error"}
