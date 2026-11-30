@@ -46,7 +46,11 @@ MAX_WORKERS = 1
 SCORE_THRESHOLD = 60
 
 # Max number of failing audits (reasons) listed per page/strategy.
-MAX_ISSUES = 5
+MAX_ISSUES = 6
+
+# Only audits Lighthouse marks as failing (red, score below 0.5) are listed as
+# reasons; orange "needs improvement" audits (0.5-0.9) are left out.
+ISSUE_SCORE_LIMIT = 0.5
 
 ISSUE_GROUPS = {"load-opportunities", "diagnostics", "insights"}
 SKIP_DISPLAY_MODES = {"notApplicable", "manual", "informative", "error"}
@@ -86,7 +90,7 @@ def extract_issues(lighthouse_result):
         if ref.get("group") not in ISSUE_GROUPS:
             continue
         audit = audits.get(ref["id"])
-        if not audit or audit.get("score") is None or audit["score"] >= 0.9:
+        if not audit or audit.get("score") is None or audit["score"] >= ISSUE_SCORE_LIMIT:
             continue
         if audit.get("scoreDisplayMode") in SKIP_DISPLAY_MODES:
             continue
@@ -103,13 +107,23 @@ def extract_issues(lighthouse_result):
     return [text for _, _, text in found[:MAX_ISSUES]]
 
 
-def fetch_pagespeed(url, strategy, attempts=3):
+def safe_issues(lighthouse_result, url, strategy):
+    # The reasons list is a nice-to-have: if parsing it ever breaks, keep the
+    # scores instead of treating the whole PageSpeed call as failed.
+    try:
+        return extract_issues(lighthouse_result)
+    except Exception as exc:  # noqa: BLE001
+        safe_print(f"  [warn] could not read audit reasons for {strategy} {url}: {exc!r}")
+        return []
+
+
+def fetch_pagespeed(url, strategy, attempts=4):
     api_url = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed"
     params = {"url": url, "strategy": strategy, "key": PAGESPEED_API_KEY}
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
-            resp = requests.get(api_url, params=params, timeout=60)
+            resp = requests.get(api_url, params=params, timeout=120)
             raise_with_body(resp)
             data = resp.json()
             audits = data["lighthouseResult"]["audits"]
@@ -121,13 +135,13 @@ def fetch_pagespeed(url, strategy, attempts=3):
                 "tbt": round(audits["total-blocking-time"]["numericValue"]),
                 "cls": round(audits["cumulative-layout-shift"]["numericValue"], 3),
                 "si": round(audits["speed-index"]["numericValue"] / 1000, 2),
-                "issues": extract_issues(data["lighthouseResult"]),
+                "issues": safe_issues(data["lighthouseResult"], url, strategy),
             }
         except Exception as exc:  # noqa: BLE001 - want to retry on any failure
             last_error = exc
             safe_print(f"  [warn] {strategy} attempt {attempt} failed for {url}: {exc}")
             if attempt < attempts:
-                time.sleep(5 * attempt)
+                time.sleep(10 * attempt)
     raise RuntimeError(f"PageSpeed failed for {url} ({strategy}): {last_error}")
 
 
